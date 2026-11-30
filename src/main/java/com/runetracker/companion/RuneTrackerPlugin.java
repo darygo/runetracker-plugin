@@ -37,8 +37,7 @@ import okhttp3.Response;
 @PluginDescriptor(
 	name = "Runetracker",
 	description = "Sends your own loot, collection log unlocks, and pets to a Runetracker server you configure. Nothing is sent until you turn on Send events.",
-	tags = {"loot", "collection", "pet", "clan"},
-	enabledByDefault = false
+	tags = {"loot", "collection", "pet", "clan"}
 )
 @PluginDependency(LootTrackerPlugin.class)
 public class RuneTrackerPlugin extends Plugin
