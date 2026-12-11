@@ -2,48 +2,50 @@ package com.runetracker.companion;
 
 import com.google.gson.Gson;
 import com.google.inject.Provides;
-import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
+import net.runelite.api.GameState;
+import net.runelite.api.Item;
+import net.runelite.api.ItemContainer;
+import net.runelite.api.ScriptID;
 import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.GameTick;
+import net.runelite.api.events.ScriptPreFired;
+import net.runelite.api.events.VarbitChanged;
+import net.runelite.api.gameval.InventoryID;
+import net.runelite.api.gameval.VarClientID;
+import net.runelite.api.gameval.VarPlayerID;
+import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.game.ItemStack;
 import net.runelite.client.plugins.Plugin;
-import net.runelite.client.plugins.PluginDependency;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.loottracker.LootReceived;
-import net.runelite.client.plugins.loottracker.LootTrackerPlugin;
-import okhttp3.Call;
-import okhttp3.Callback;
-import okhttp3.MediaType;
+import net.runelite.http.api.item.ItemPrice;
 import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
 
 @Slf4j
 @PluginDescriptor(
 	name = "Runetracker",
-	description = "Sends your own loot, collection log unlocks, and pets to a Runetracker server you configure. Nothing is sent until you turn on Send events.",
-	tags = {"loot", "collection", "pet", "clan"}
+	description = "Sends your own loot, collection log unlocks, and pets to a Runetracker server and/or Discord webhook you configure. Nothing is sent until you turn on Send events.",
+	tags = {"loot", "collection", "pet", "clan", "discord", "webhook"}
 )
-@PluginDependency(LootTrackerPlugin.class)
 public class RuneTrackerPlugin extends Plugin
 {
-	private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
 	private static final long RECENT_MS = 20_000L;
+	/** Ticks after login before the game settings are read. */
+	private static final int SETTING_CHECK_DELAY_TICKS = 5;
+	/** A varp change this soon after our own count is the game catching up, so it is not used to resync. */
+	private static final int CLOG_RESYNC_QUIET_TICKS = 15;
 
 	@Inject
 	private Client client;
@@ -64,77 +66,192 @@ public class RuneTrackerPlugin extends Plugin
 	private ScheduledExecutorService executor;
 
 	private Gson gson;
-	private final Set<ScheduledFuture<?>> retries = ConcurrentHashMap.newKeySet();
-	private volatile boolean running;
+	private EventSender sender;
+	private final PetCollector pets = new PetCollector();
+	private final RecentItems recentItems = new RecentItems();
+
 	private boolean warnedBadUrl;
+	private boolean warnedBadWebhook;
+	private boolean warnedClogSetting;
+	private int loggedInTicks;
+	private boolean popupStarted;
+
 	private String recentSource;
 	private long recentSourceAt;
-	private String recentPetName;
-	private long recentPetNameAt;
 	private String recentKillSource;
 	private int recentKillCount;
 	private long recentKillAt;
+
+	/** Collection log slots filled, kept locally because the varp lags the chat line. -1 when unknown. */
+	private int clogCompleted = -1;
+	private int lastClogTick = -100;
 
 	@Override
 	protected void startUp()
 	{
 		gson = baseGson.newBuilder().disableHtmlEscaping().serializeNulls().create();
+		sender = new EventSender(okHttpClient, executor);
 		warnedBadUrl = false;
-		running = true;
+		warnedBadWebhook = false;
+		warnedClogSetting = false;
+		loggedInTicks = 0;
+		popupStarted = false;
+		clogCompleted = -1;
+		pets.reset();
+		recentItems.clear();
 		log.debug("Runetracker started");
 	}
 
 	@Override
 	protected void shutDown()
 	{
-		running = false;
-		for (ScheduledFuture<?> retry : retries)
+		if (sender != null)
 		{
-			retry.cancel(false);
+			sender.shutdown();
+			sender = null;
 		}
-		retries.clear();
+		pets.reset();
+		recentItems.clear();
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		GameState state = event.getGameState();
+		if (state == GameState.LOGGED_IN)
+		{
+			loggedInTicks = 0;
+		}
+		else if (state != GameState.HOPPING && state != GameState.LOADING)
+		{
+			loggedInTicks = 0;
+			clogCompleted = -1;
+			popupStarted = false;
+			pets.reset();
+			recentItems.clear();
+		}
+	}
+
+	@Subscribe
+	public void onGameTick(GameTick tick)
+	{
+		if (client.getGameState() != GameState.LOGGED_IN)
+		{
+			return;
+		}
+		loggedInTicks++;
+
+		if (clogCompleted < 0)
+		{
+			int count = client.getVarpValue(VarPlayerID.COLLECTION_COUNT);
+			if (count > 0)
+			{
+				clogCompleted = count;
+			}
+		}
+
+		PetCollector.Result pet = pets.poll(client.getTickCount());
+		if (pet != null)
+		{
+			sendPet(pet);
+		}
+
+		if (!warnedClogSetting && loggedInTicks >= SETTING_CHECK_DELAY_TICKS && loggedInTicks % 5 == 0)
+		{
+			warnIfCollectionLogSettingOff();
+		}
+	}
+
+	@Subscribe
+	public void onVarbitChanged(VarbitChanged event)
+	{
+		if (event.getVarpId() == VarPlayerID.COLLECTION_COUNT
+			&& client.getTickCount() - lastClogTick > CLOG_RESYNC_QUIET_TICKS
+			&& event.getValue() > 0)
+		{
+			clogCompleted = event.getValue();
+		}
+		else if (event.getVarbitId() == VarbitID.OPTION_COLLECTION_NEW_ITEM && loggedInTicks >= SETTING_CHECK_DELAY_TICKS)
+		{
+			warnIfCollectionLogSettingOff();
+		}
+	}
+
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		if ("runetracker-events".equals(event.getGroup()) && loggedInTicks >= SETTING_CHECK_DELAY_TICKS)
+		{
+			warnIfCollectionLogSettingOff();
+		}
 	}
 
 	@Subscribe
 	public void onChatMessage(ChatMessage chatMessage)
 	{
+		if (chatMessage.getType() == ChatMessageType.CLAN_MESSAGE)
+		{
+			ChatNotice clan = ChatEventParser.parseClanBroadcast(chatMessage.getMessage());
+			if (clan.kind == ChatNotice.Kind.CLAN_PET && sameName(clan.user, localRsn()))
+			{
+				pets.onClanName(clan.name, client.getTickCount());
+			}
+			return;
+		}
 		if (chatMessage.getType() != ChatMessageType.GAMEMESSAGE)
 		{
 			return;
 		}
+		int tick = client.getTickCount();
 		ChatNotice notice = ChatEventParser.parse(chatMessage.getMessage());
-		if (notice.kind == ChatNotice.Kind.KILL_COUNT)
+		switch (notice.kind)
 		{
-			recentKillSource = notice.name;
-			recentKillCount = notice.count;
-			recentKillAt = System.currentTimeMillis();
-			return;
+			case KILL_COUNT:
+				recentKillSource = notice.name;
+				recentKillCount = notice.count;
+				recentKillAt = System.currentTimeMillis();
+				break;
+			case COLLECTION_LOG:
+				handleCollectionLog(notice.name);
+				break;
+			case UNTRADEABLE_DROP:
+				pets.onName(notice.name, tick);
+				break;
+			case PET:
+				pets.onPetLine(notice.duplicate, tick);
+				break;
+			default:
+				break;
 		}
-		if (!config.sendEvents())
+	}
+
+	/**
+	 * The popup shown when the in-game new-addition setting is "popup". RuneLite's own Screenshot plugin reads it the
+	 * same way: script 3346 starts the notification and script 3347 fires once the title and text are filled in.
+	 */
+	@Subscribe
+	public void onScriptPreFired(ScriptPreFired event)
+	{
+		if (event.getScriptId() == ScriptID.NOTIFICATION_START)
 		{
-			return;
+			popupStarted = true;
 		}
-		String rsn = localRsn();
-		if (rsn == null)
+		else if (event.getScriptId() == ScriptID.NOTIFICATION_DELAY)
 		{
-			return;
-		}
-		if (notice.kind == ChatNotice.Kind.COLLECTION_LOG)
-		{
-			rememberPetName(notice.name);
-			if (config.sendCollectionLog())
+			boolean started = popupStarted;
+			popupStarted = false;
+			if (!started)
 			{
-				send(EventJson.collectionLog(gson, rsn, eventId(), notice.name, recentSource()), false);
+				return;
 			}
-			if (config.sendPets() && ChatNotice.looksLikePet(notice.name))
+			ChatNotice popup = ChatEventParser.parsePopup(
+				client.getVarcStrValue(VarClientID.NOTIFICATION_TITLE),
+				client.getVarcStrValue(VarClientID.NOTIFICATION_MAIN)
+			);
+			if (popup.kind == ChatNotice.Kind.COLLECTION_LOG)
 			{
-				send(EventJson.pet(gson, rsn, eventId(), notice.name, recentSource(), false), false);
+				handleCollectionLog(popup.name);
 			}
-		}
-		else if (notice.kind == ChatNotice.Kind.PET && config.sendPets())
-		{
-			String petName = fresh(recentPetName, recentPetNameAt) ? recentPetName : null;
-			send(EventJson.pet(gson, rsn, eventId(), petName, recentSource(), notice.duplicate), false);
 		}
 	}
 
@@ -156,8 +273,7 @@ public class RuneTrackerPlugin extends Plugin
 			return;
 		}
 
-		List<int[]> items = new ArrayList<int[]>();
-		List<String> names = new ArrayList<String>();
+		TrackedEvent tracked = new TrackedEvent(TrackedEvent.Type.LOOT, rsn, eventId());
 		int minimum = Math.max(0, config.minimumClientValue());
 		for (ItemStack stack : event.getItems())
 		{
@@ -173,34 +289,237 @@ public class RuneTrackerPlugin extends Plugin
 			{
 				name = "Item " + id;
 			}
-			items.add(new int[]{id, quantity});
-			names.add(name);
-			if (ChatNotice.looksLikePet(name))
-			{
-				rememberPetName(name);
-			}
+			tracked.items.add(new TrackedEvent.Stack(id, quantity, name, clientPrice));
+			pets.onName(name, client.getTickCount());
 		}
-		if (items.isEmpty())
+		if (tracked.items.isEmpty())
 		{
 			return;
 		}
 
-		Integer killCount = null;
+		tracked.source = event.getName();
 		if (fresh(recentKillSource, recentKillAt) && ChatEventParser.sourcesMatch(event.getName(), recentKillSource))
 		{
-			killCount = recentKillCount;
+			tracked.killCount = recentKillCount;
 		}
-		String category = event.getType() == null ? null : event.getType().name().toLowerCase();
-		send(EventJson.loot(gson, rsn, eventId(), event.getName(), category, killCount, items, names), false);
+		tracked.category = event.getType() == null ? null : event.getType().name().toLowerCase();
+		send(tracked);
 	}
 
-	private void rememberPetName(String name)
+	private void handleCollectionLog(String itemName)
 	{
-		if (ChatNotice.looksLikePet(name))
+		int tick = client.getTickCount();
+		if (!recentItems.firstSighting(itemName, tick))
 		{
-			recentPetName = name;
-			recentPetNameAt = System.currentTimeMillis();
+			// The chat line and the popup both fired for this item.
+			return;
 		}
+		lastClogTick = tick;
+		if (clogCompleted >= 0)
+		{
+			clogCompleted++;
+		}
+		pets.onName(itemName, tick);
+
+		if (!config.sendEvents() || !config.sendCollectionLog())
+		{
+			return;
+		}
+		String rsn = localRsn();
+		if (rsn == null)
+		{
+			return;
+		}
+		TrackedEvent tracked = new TrackedEvent(TrackedEvent.Type.COLLECTION_LOG, rsn, eventId());
+		tracked.itemName = itemName;
+		tracked.source = recentSource();
+		int total = client.getVarpValue(VarPlayerID.COLLECTION_COUNT_MAX);
+		if (total > 0 && clogCompleted > 0)
+		{
+			tracked.completed = clogCompleted;
+			tracked.total = total;
+		}
+		tracked.itemId = findItemId(itemName);
+		send(tracked);
+	}
+
+	private void sendPet(PetCollector.Result pet)
+	{
+		if (!config.sendEvents() || !config.sendPets())
+		{
+			return;
+		}
+		String rsn = localRsn();
+		if (rsn == null)
+		{
+			return;
+		}
+		TrackedEvent tracked = new TrackedEvent(TrackedEvent.Type.PET, rsn, eventId());
+		tracked.itemName = pet.name;
+		tracked.duplicate = pet.duplicate;
+		tracked.source = recentSource();
+		if (pet.name != null)
+		{
+			tracked.itemId = findItemId(pet.name);
+		}
+		send(tracked);
+	}
+
+	/**
+	 * Sends one event to the Runetracker server and/or the Discord webhook(s), as configured.
+	 */
+	private void send(TrackedEvent event)
+	{
+		EventSender out = sender;
+		if (out == null || !config.sendEvents())
+		{
+			return;
+		}
+
+		if (config.sendToServer())
+		{
+			String problem = ServerUrl.problem(config.serverUrl());
+			String url = problem == null ? ServerUrl.eventUrl(config.serverUrl()) : null;
+			if (url == null)
+			{
+				if (!warnedBadUrl)
+				{
+					warnedBadUrl = true;
+					log.warn("Runetracker server not used: {}", problem);
+				}
+			}
+			else
+			{
+				out.post(url, serverJson(event), config.clanCode());
+			}
+		}
+
+		List<String> hooks = WebhookUrls.resolve(config.discordWebhooks(), overrideFor(event.type));
+		if (hooks.isEmpty())
+		{
+			warnAboutIgnoredWebhooks();
+			return;
+		}
+		String body = DiscordEmbeds.build(gson, event);
+		for (String hook : hooks)
+		{
+			out.post(hook, body, null);
+		}
+	}
+
+	private String overrideFor(TrackedEvent.Type type)
+	{
+		switch (type)
+		{
+			case LOOT:
+				return config.lootWebhooks();
+			case COLLECTION_LOG:
+				return config.collectionLogWebhooks();
+			default:
+				return config.petWebhooks();
+		}
+	}
+
+	private void warnAboutIgnoredWebhooks()
+	{
+		if (warnedBadWebhook)
+		{
+			return;
+		}
+		int bad = WebhookUrls.countInvalid(config.discordWebhooks())
+			+ WebhookUrls.countInvalid(config.lootWebhooks())
+			+ WebhookUrls.countInvalid(config.collectionLogWebhooks())
+			+ WebhookUrls.countInvalid(config.petWebhooks());
+		if (bad > 0)
+		{
+			warnedBadWebhook = true;
+			log.warn("Runetracker ignored {} Discord webhook URL(s): only https://discord.com/api/webhooks/<id>/<token> is accepted", bad);
+		}
+	}
+
+	private String serverJson(TrackedEvent event)
+	{
+		switch (event.type)
+		{
+			case LOOT:
+				List<int[]> items = new java.util.ArrayList<int[]>();
+				List<String> names = new java.util.ArrayList<String>();
+				for (TrackedEvent.Stack stack : event.items)
+				{
+					items.add(new int[]{stack.id, stack.quantity});
+					names.add(stack.name);
+				}
+				return EventJson.loot(gson, event.rsn, event.eventId, event.source, event.category, event.killCount, items, names);
+			case COLLECTION_LOG:
+				return EventJson.collectionLog(gson, event.rsn, event.eventId, event.itemName, event.source);
+			default:
+				return EventJson.pet(gson, event.rsn, event.eventId, event.itemName, event.source, event.duplicate);
+		}
+	}
+
+	/**
+	 * Tells the player once per session, in game chat, when the game setting that produces collection log messages
+	 * and popups is off.
+	 */
+	private void warnIfCollectionLogSettingOff()
+	{
+		if (warnedClogSetting || client.getGameState() != GameState.LOGGED_IN)
+		{
+			return;
+		}
+		if (!config.sendEvents() || !config.sendCollectionLog())
+		{
+			return;
+		}
+		if (client.getVarbitValue(VarbitID.OPTION_COLLECTION_NEW_ITEM) != 0)
+		{
+			return;
+		}
+		warnedClogSetting = true;
+		client.addChatMessage(
+			ChatMessageType.CONSOLE,
+			"",
+			"Runetracker: new collection log items can't be reported while the in-game settings 'Collection log - New addition notification' and 'Collection log - New addition popup' are both off. "
+				+ "Turn on either one in the game settings.",
+			null
+		);
+	}
+
+	/**
+	 * Best-effort item id, for the Discord thumbnail only. Looks in the inventory and worn items first, then the
+	 * client's price list. Returns null when it can't be found, and the embed just has no picture.
+	 */
+	private Integer findItemId(String itemName)
+	{
+		if (itemName == null || WebhookUrls.parse(config.discordWebhooks() + "\n" + config.lootWebhooks() + "\n"
+			+ config.collectionLogWebhooks() + "\n" + config.petWebhooks()).isEmpty())
+		{
+			return null;
+		}
+		int[] containers = {InventoryID.INV, InventoryID.WORN};
+		for (int containerId : containers)
+		{
+			ItemContainer container = client.getItemContainer(containerId);
+			if (container == null)
+			{
+				continue;
+			}
+			for (Item item : container.getItems())
+			{
+				if (item.getId() > 0 && itemName.equalsIgnoreCase(itemManager.getItemComposition(item.getId()).getName()))
+				{
+					return itemManager.canonicalize(item.getId());
+				}
+			}
+		}
+		for (ItemPrice price : itemManager.search(itemName))
+		{
+			if (itemName.equalsIgnoreCase(price.getName()))
+			{
+				return price.getId();
+			}
+		}
+		return null;
 	}
 
 	private String recentSource()
@@ -223,73 +542,14 @@ public class RuneTrackerPlugin extends Plugin
 		return name.isEmpty() ? null : name;
 	}
 
+	private static boolean sameName(String a, String b)
+	{
+		return a != null && b != null && a.replace('\u00a0', ' ').trim().equalsIgnoreCase(b.replace('\u00a0', ' ').trim());
+	}
+
 	private static String eventId()
 	{
 		return UUID.randomUUID().toString().replace("-", "");
-	}
-
-	private void send(String json, boolean retry)
-	{
-		String url = ServerUrl.eventUrl(config.serverUrl());
-		if (url == null)
-		{
-			if (!warnedBadUrl)
-			{
-				warnedBadUrl = true;
-				log.warn("Runetracker server URL is empty or not allowed. Discord webhook URLs are refused.");
-			}
-			return;
-		}
-		Request.Builder builder = new Request.Builder()
-			.url(url)
-			.post(RequestBody.create(JSON, json));
-		String code = config.clanCode() == null ? "" : config.clanCode().trim();
-		if (!code.isEmpty())
-		{
-			builder.header("X-Clan-Code", code);
-		}
-		okHttpClient.newCall(builder.build()).enqueue(new Callback()
-		{
-			@Override
-			public void onFailure(Call call, IOException e)
-			{
-				log.debug("Runetracker request failed: {}", e.getMessage());
-				scheduleRetry(json, retry);
-			}
-
-			@Override
-			public void onResponse(Call call, Response response)
-			{
-				int status = response.code();
-				response.close();
-				if (status == 429 || status == 502 || status == 503)
-				{
-					scheduleRetry(json, retry);
-				}
-				else if (status >= 400)
-				{
-					log.debug("Runetracker rejected an event with HTTP {}", status);
-				}
-			}
-		});
-	}
-
-	private void scheduleRetry(String json, boolean retry)
-	{
-		if (retry || !running)
-		{
-			return;
-		}
-		ScheduledFuture<?>[] holder = new ScheduledFuture<?>[1];
-		holder[0] = executor.schedule(() ->
-		{
-			retries.remove(holder[0]);
-			if (running)
-			{
-				send(json, true);
-			}
-		}, 5, TimeUnit.SECONDS);
-		retries.add(holder[0]);
 	}
 
 	@Provides

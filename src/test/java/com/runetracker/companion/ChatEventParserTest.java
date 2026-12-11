@@ -31,6 +31,43 @@ public class ChatEventParserTest
 	}
 
 	@Test
+	public void untradeableDropLineIsParsed()
+	{
+		ChatNotice notice = ChatEventParser.parse("<col=ef1020>Untradeable drop: Vorki</col>");
+		Assert.assertEquals(ChatNotice.Kind.UNTRADEABLE_DROP, notice.kind);
+		Assert.assertEquals("Vorki", notice.name);
+	}
+
+	@Test
+	public void popupIsParsedLikeTheChatLine()
+	{
+		ChatNotice popup = ChatEventParser.parsePopup("Collection log", "New item:<br><br><col=ffffff>Chompy bird hat</col>");
+		Assert.assertEquals(ChatNotice.Kind.COLLECTION_LOG, popup.kind);
+		Assert.assertEquals("Chompy bird hat", popup.name);
+
+		Assert.assertEquals(ChatNotice.Kind.NONE, ChatEventParser.parsePopup("Combat Task Completed!", "New item:<br>Nothing").kind);
+		Assert.assertEquals(ChatNotice.Kind.NONE, ChatEventParser.parsePopup("Collection log", "Something else").kind);
+		Assert.assertEquals(ChatNotice.Kind.NONE, ChatEventParser.parsePopup(null, null).kind);
+		Assert.assertEquals(ChatNotice.Kind.NONE, ChatEventParser.parsePopup("Collection log", "New item:<br><br>").kind);
+	}
+
+	@Test
+	public void clanBroadcastGivesUserAndPetName()
+	{
+		ChatNotice milestone = ChatEventParser.parseClanBroadcast("Zezima has a funny feeling like he's being followed: Pet snakeling at 1,000 killcount.");
+		Assert.assertEquals(ChatNotice.Kind.CLAN_PET, milestone.kind);
+		Assert.assertEquals("Zezima", milestone.user);
+		Assert.assertEquals("Pet snakeling", milestone.name);
+
+		ChatNotice plain = ChatEventParser.parseClanBroadcast("Iron Man feels something weird sneaking into his backpack: Baby mole");
+		Assert.assertEquals(ChatNotice.Kind.CLAN_PET, plain.kind);
+		Assert.assertEquals("Iron Man", plain.user);
+		Assert.assertEquals("Baby mole", plain.name);
+
+		Assert.assertEquals(ChatNotice.Kind.NONE, ChatEventParser.parseClanBroadcast("Zezima received a drop: Twisted bow (1,000,000 coins)").kind);
+	}
+
+	@Test
 	public void killCountMatchesTheLootSource()
 	{
 		ChatNotice raid = ChatEventParser.parse("Your completed Chambers of Xeric count is: 1,234.");
@@ -42,21 +79,6 @@ public class ChatEventParserTest
 		Assert.assertEquals("Zulrah", boss.name);
 		Assert.assertEquals(Integer.valueOf(50), boss.count);
 		Assert.assertFalse(ChatEventParser.sourcesMatch("Cow", boss.name));
-	}
-
-	@Test
-	public void serverUrlRejectsDiscordWebhooksAndAppendsTheEventPath()
-	{
-		Assert.assertEquals(
-			"https://tracker.example.com/api/v1/events",
-			ServerUrl.eventUrl("https://tracker.example.com/")
-		);
-		Assert.assertEquals(
-			"https://tracker.example.com/api/v1/events",
-			ServerUrl.eventUrl("https://tracker.example.com/api/v1/events")
-		);
-		Assert.assertNull(ServerUrl.eventUrl("https://discord.com/api/webhooks/1/token"));
-		Assert.assertNull(ServerUrl.eventUrl(""));
 	}
 
 	@Test
