@@ -11,20 +11,30 @@ public final class ChatNotice
 		NONE,
 		COLLECTION_LOG,
 		PET,
-		KILL_COUNT
+		KILL_COUNT,
+		UNTRADEABLE_DROP,
+		CLAN_PET
 	}
 
 	public final Kind kind;
 	public final String name;
 	public final Integer count;
 	public final boolean duplicate;
+	/** The player a clan broadcast is about; only set for {@link Kind#CLAN_PET}. */
+	public final String user;
 
 	private ChatNotice(Kind kind, String name, Integer count, boolean duplicate)
+	{
+		this(kind, name, count, duplicate, null);
+	}
+
+	private ChatNotice(Kind kind, String name, Integer count, boolean duplicate, String user)
 	{
 		this.kind = kind;
 		this.name = name;
 		this.count = count;
 		this.duplicate = duplicate;
+		this.user = user;
 	}
 
 	public static ChatNotice none()
@@ -45,6 +55,16 @@ public final class ChatNotice
 	public static ChatNotice killCount(String source, int count)
 	{
 		return new ChatNotice(Kind.KILL_COUNT, source, count, false);
+	}
+
+	public static ChatNotice untradeableDrop(String itemName)
+	{
+		return new ChatNotice(Kind.UNTRADEABLE_DROP, itemName, null, false);
+	}
+
+	public static ChatNotice clanPet(String user, String petName)
+	{
+		return new ChatNotice(Kind.CLAN_PET, petName, null, false, user);
 	}
 
 	public static boolean looksLikePet(String itemName)
